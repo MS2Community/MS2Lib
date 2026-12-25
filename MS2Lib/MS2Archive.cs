@@ -10,6 +10,7 @@ using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace MS2Lib;
 
@@ -25,6 +26,7 @@ public class MS2Archive : IMS2Archive {
         Files = new ConcurrentDictionary<long, IMS2File>();
     }
     protected MemoryMappedFile MappedDataFile { get; set; }
+    private SafeFileHandle DataFileHandle { get; set; }
     protected IMS2SizeHeader FileInfoHeaderSize { get; set; }
     protected IMS2SizeHeader FileDataHeaderSize { get; set; }
     protected ConcurrentDictionary<long, IMS2File> Files { get; }
@@ -98,6 +100,9 @@ public class MS2Archive : IMS2Archive {
             MappedDataFile = null;
         }
 
+        DataFileHandle?.Dispose();
+        DataFileHandle = null;
+
         FileInfoHeaderSize = null;
         FileDataHeaderSize = null;
 
@@ -117,12 +122,24 @@ public class MS2Archive : IMS2Archive {
         Reset();
 
         await using FileStream headerStream = File.OpenRead(headerFilePath);
-        await using FileStream dataStream = File.OpenRead(dataFilePath);
 
-        await LoadAsync(headerStream, dataStream).ConfigureAwait(false);
+        try {
+            DataFileHandle = File.OpenHandle(dataFilePath);
+            MappedDataFile = MemoryMappedFile.CreateFromFile(DataFileHandle, null, 0L, MemoryMappedFileAccess.Read, HandleInheritability.None, true);
+            await InternalLoadAsync(headerStream).ConfigureAwait(false);
+        } catch {
+            Reset();
+            throw;
+        }
     }
 
     protected async Task LoadAsync(FileStream headerStream, FileStream dataStream) {
+        if (Files.IsEmpty) {
+            // Nothing is left that reads from the data file of an earlier load, so that one can be closed.
+            Reset();
+        }
+        // The caller owns this stream, so its files are read through the mapping.
+        DataFileHandle = null;
         MappedDataFile = MemoryMappedFile.CreateFromFile(dataStream, null, 0L, MemoryMappedFileAccess.Read, HandleInheritability.None, true);
 
         try {
@@ -162,7 +179,9 @@ public class MS2Archive : IMS2Archive {
         for (int i = 0; i < fileCount; i++) {
             IMS2FileInfo fileInfo = await fileInfoCrypto.ReadAsync(reader).ConfigureAwait(false);
             IMS2FileHeader fileHeader = await fileHeaderCrypto.ReadAsync(fileDataHeaderDecrypted).ConfigureAwait(false);
-            var file = new MS2File(this, MappedDataFile, fileInfo, fileHeader, true);
+            var file = new MS2File(this, MappedDataFile, fileInfo, fileHeader, true) {
+                DataFileHandle = DataFileHandle,
+            };
 
             Add(file);
         }
@@ -189,11 +208,15 @@ public class MS2Archive : IMS2Archive {
             throw new ObjectDisposedException(nameof(MS2Archive));
         }
 
-        await using FileStream headerStream = File.OpenWrite(headerFilePath);
+        var input = new ArchiveFileInput(CryptoRepository, Files.Values.OrderBy(f => f.Id).ToArray());
+        await Task.Run(() => ArchiveWriter.Write(input, headerFilePath, dataFilePath)).ConfigureAwait(false);
+    }
 
-        headerStream.SetLength(0L);
-
-        await SaveConcurrentAsync(headerStream, dataFilePath);
+    /// <summary>Writes to the given files directly, so a run that fails leaves them incomplete.</summary>
+    protected async Task SaveConcurrentAsync(FileStream headerStream, string dataFilePath) {
+        var input = new ArchiveFileInput(CryptoRepository, Files.Values.OrderBy(f => f.Id).ToArray());
+        using SafeFileHandle data = File.OpenHandle(dataFilePath, FileMode.Create, FileAccess.Write, FileShare.None);
+        await Task.Run(() => ArchiveWriter.Write(input, headerStream, data)).ConfigureAwait(false);
     }
 
     protected async Task SaveAsync(FileStream headerStream, FileStream dataStream) {
@@ -242,101 +265,6 @@ public class MS2Archive : IMS2Archive {
             await fileHeaderEncryptedStream.CopyToAsync(headerStream).ConfigureAwait(false);
         }
     }
-
-    protected async Task SaveConcurrentAsync(FileStream headerStream, string dataFilePath) {
-        FileStream dataStream = File.Open(dataFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        dataStream.SetLength(0L);
-
-        IMS2ArchiveHeaderCrypto archiveHeaderCrypto = CryptoRepository.GetArchiveHeaderCrypto();
-        IMS2FileInfoCrypto fileInfoCrypto = CryptoRepository.GetFileInfoReaderCrypto();
-        IMS2FileHeaderCrypto fileHeaderCrypto = CryptoRepository.GetFileHeaderCrypto();
-
-        using var fileHeaderMemoryStream = new MemoryStream();
-
-        IMS2File[] files = Files.Values.OrderBy(f => f.Id).ToArray();
-        long fileCount = files.Length;
-
-        // prepare for writing (encrypt if necessary) load everything in memory
-        Task<(Stream stream, IMS2SizeHeader size)>[] archivingTasks = files.Select(async file => {
-            await Task.Yield();
-
-            (Stream stream, IMS2SizeHeader size) = await file.GetStreamForArchivingAsync().ConfigureAwait(false);
-
-            if (stream is MemoryStream ms) {
-                return ((Stream) ms, size);
-            }
-            if (stream is KeepOpenStreamProxy {Stream: MemoryStream} proxy) {
-                return (proxy, size);
-            }
-            byte[] buffer = new byte[size.EncodedSize];
-            var newMs = new MemoryStream(buffer);
-            await stream.CopyToAsync(newMs).ConfigureAwait(false);
-            stream.Dispose();
-            newMs.Position = 0;
-
-            return (newMs, size);
-        }).ToArray();
-
-        await Task.WhenAll(archivingTasks).ConfigureAwait(false);
-
-        long offset = 0;
-        var streams = new Stream[fileCount];
-        var fileHeaders = new IMS2FileHeader[fileCount];
-
-        // Use StreamWriter over MemoryStream for cross-platform consistency
-        using var fileInfoMemoryStream = new MemoryStream();
-        await using (var fileInfoWriter = new StreamWriter(fileInfoMemoryStream, Encoding.ASCII, 1 << 10, true)) {
-            fileInfoWriter.NewLine = "\r\n";
-            for (int i = 0; i < fileCount; i++) {
-                (Stream stream, IMS2SizeHeader size) = await archivingTasks[i].ConfigureAwait(false);
-                IMS2File file = files[i];
-
-                streams[i] = stream;
-
-                await fileInfoCrypto.WriteAsync(fileInfoWriter, file.Info).ConfigureAwait(false);
-
-                IMS2FileHeader newFileHeader = new MS2FileHeader(size, file.Header.Id, offset, file.Header.CompressionType);
-                fileHeaders[i] = newFileHeader;
-
-                await fileHeaderCrypto.WriteAsync(fileHeaderMemoryStream, newFileHeader).ConfigureAwait(false);
-
-                offset += size.EncodedSize;
-            }
-            await fileInfoWriter.FlushAsync();
-        }
-        fileInfoMemoryStream.Position = 0;
-        fileHeaderMemoryStream.Position = 0;
-
-        // TODO: are those always compressed?
-        (Stream fileInfoEncryptedStream, IMS2SizeHeader fileInfoSize) = await CryptoRepository.GetEncryptionStreamAsync(fileInfoMemoryStream, fileInfoMemoryStream.Length, true).ConfigureAwait(false);
-        (Stream fileHeaderEncryptedStream, IMS2SizeHeader fileHeaderSize) = await CryptoRepository.GetEncryptionStreamAsync(fileHeaderMemoryStream, fileHeaderMemoryStream.Length, true).ConfigureAwait(false);
-
-        // write data file
-        using (var mmf = MemoryMappedFile.CreateFromFile(dataStream, null, offset, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, false)) {
-            Task[] dataWritingTasks = fileHeaders.Select(async (fileHeader, i) => {
-                await Task.Yield();
-
-                await using Stream stream = streams[i];
-
-                await using MemoryMappedViewStream mmfStream = mmf.CreateViewStream(fileHeader.Offset, fileHeader.Size.EncodedSize, MemoryMappedFileAccess.Write);
-                await stream.CopyToAsync(mmfStream).ConfigureAwait(false);
-            }).ToArray();
-
-            await Task.WhenAll(dataWritingTasks).ConfigureAwait(false);
-        }
-
-        // write header stream (m2h)
-        await using var headerWriter = new BinaryWriter(headerStream, Encoding.ASCII, true);
-        headerWriter.Write((uint) CryptoRepository.CryptoMode);
-
-        await archiveHeaderCrypto.WriteAsync(headerStream, fileInfoSize, fileHeaderSize, fileCount).ConfigureAwait(false);
-
-        await using (fileInfoEncryptedStream)
-        await using (fileHeaderEncryptedStream) {
-            await fileInfoEncryptedStream.CopyToAsync(headerStream).ConfigureAwait(false);
-            await fileHeaderEncryptedStream.CopyToAsync(headerStream).ConfigureAwait(false);
-        }
-    }
     #endregion
 
     #region IDisposable interface
@@ -367,6 +295,15 @@ public class MS2Archive : IMS2Archive {
     }
     public static IMS2Archive GetArchiveNS2F() {
         return new MS2Archive(Repositories.Repos[MS2CryptoMode.NS2F]);
+    }
+
+    /// <summary>
+    ///     Packs files from disk into a new archive, reading each one only when it is needed. Their ids are their positions
+    ///     in <paramref name="files" />, counting from 1. An archive already at the destination is replaced once the new
+    ///     one is complete, and stays as it is if that fails.
+    /// </summary>
+    public static Task CreateAsync(IMS2ArchiveCryptoRepository cryptoRepository, IReadOnlyList<MS2SourceFile> files, string headerFilePath, string dataFilePath) {
+        return Task.Run(() => ArchiveWriter.Write(new SourceFileInput(cryptoRepository, files), headerFilePath, dataFilePath));
     }
 
     public static async Task<IMS2Archive> GetAndLoadArchiveAsync(string headerFilePath, string dataFilePath) {

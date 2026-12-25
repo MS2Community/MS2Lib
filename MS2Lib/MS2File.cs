@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace MS2Lib;
 
@@ -34,17 +35,14 @@ public class MS2File : IMS2File {
 
     protected Stream DataStream { get; }
     protected MemoryMappedFile DataMemoryMappedFile { get; }
+
+    /// <summary>The same file as <see cref="DataMemoryMappedFile" />, when there is a handle to read it through.</summary>
+    internal SafeFileHandle DataFileHandle { get; init; }
+
     public bool IsDataEncrypted { get; }
 
     protected CompressionType CompressionType => Header.CompressionType;
-    protected bool IsZlibCompressed =>
-        Header.CompressionType switch {
-            CompressionType.None => false,
-            CompressionType.Usm => false,
-            CompressionType.Png => false,
-            CompressionType.Zlib => true,
-            _ => throw new Exception($"Unrecognised compression type [{CompressionType}]."),
-        };
+    protected bool IsZlibCompressed => Header.CompressionType.IsZlib();
 
     [ExcludeFromCodeCoverage]
     private string DebuggerDisplay
@@ -62,11 +60,14 @@ public class MS2File : IMS2File {
         }
 
         Stream dataStream = GetDataStream();
-        if (IsDataEncrypted) {
-            return Archive.CryptoRepository.GetDecryptionStreamAsync(dataStream, Header.Size, IsZlibCompressed);
-        }
+        return IsDataEncrypted ? DecryptAsync(dataStream) : Task.FromResult(dataStream);
+    }
 
-        return Task.FromResult(dataStream);
+    private async Task<Stream> DecryptAsync(Stream dataStream) {
+        // A view of the data file stays mapped until it is disposed, and there is a limit on how many can be.
+        await using (dataStream) {
+            return await Archive.CryptoRepository.GetDecryptionStreamAsync(dataStream, Header.Size, IsZlibCompressed).ConfigureAwait(false);
+        }
     }
 
     public virtual Task<(Stream stream, IMS2SizeHeader size)> GetStreamForArchivingAsync() {
@@ -87,6 +88,10 @@ public class MS2File : IMS2File {
             DataStream.Position = Header.Offset;
 
             return new KeepOpenStreamProxy(DataStream);
+        }
+
+        if (DataFileHandle != null) {
+            return new FileRangeStream(DataFileHandle, Header.Offset, Header.Size.EncodedSize);
         }
 
         if (DataMemoryMappedFile != null) {

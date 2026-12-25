@@ -3,7 +3,10 @@ using System.Threading.Tasks;
 
 namespace MS2Lib.NS2F;
 
-public class CryptoRepositoryNS2F : IMS2ArchiveCryptoRepository {
+public class CryptoRepositoryNS2F : IMS2ArchiveCryptoRepository, IAesCtrRepository {
+    IMultiArray IAesCtrRepository.Key => Cryptography.NS2F.Key;
+    IMultiArray IAesCtrRepository.IV => Cryptography.NS2F.IV;
+
     public MS2CryptoMode CryptoMode =>
         MS2CryptoMode.NS2F;
 

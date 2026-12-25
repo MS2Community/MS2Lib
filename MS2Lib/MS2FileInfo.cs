@@ -9,6 +9,9 @@ namespace MS2Lib;
 
 [DebuggerDisplay("{DebuggerDisplay,nq}")]
 public class MS2FileInfo : IMS2FileInfo, IEquatable<MS2FileInfo> {
+    // The files of an archive come in long runs that share their root folder.
+    [ThreadStatic]
+    private static (string RootDirectory, string Id) _lastRootFolder;
 
     public MS2FileInfo(string id, string path) {
         Id = id;
@@ -33,6 +36,10 @@ public class MS2FileInfo : IMS2FileInfo, IEquatable<MS2FileInfo> {
             return string.Empty;
         }
 
+        if (rootDirectory == _lastRootFolder.RootDirectory) {
+            return _lastRootFolder.Id;
+        }
+
         var sb = new StringBuilder(rootDirectory.Length * 2);
 
         for (int i = 0; i < rootDirectory.Length; i++) {
@@ -52,7 +59,9 @@ public class MS2FileInfo : IMS2FileInfo, IEquatable<MS2FileInfo> {
             }
         }
 
-        return sb.ToString();
+        _lastRootFolder = (rootDirectory, sb.ToString());
+
+        return _lastRootFolder.Id;
     }
 
     #region Equality
