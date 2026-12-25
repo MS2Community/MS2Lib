@@ -18,10 +18,15 @@ public sealed class MS2FileInfoCrypto : IMS2FileInfoCrypto {
     }
 
     public Task WriteAsync(TextWriter textWriter, IMS2FileInfo fileInfo) {
-        if (string.IsNullOrWhiteSpace(fileInfo.RootFolderId)) {
-            return textWriter.WriteLineAsync(string.Join(PropertySeparator, fileInfo.Id, fileInfo.Path));
+        textWriter.Write(fileInfo.Id);
+        textWriter.Write(PropertySeparator);
+        if (!string.IsNullOrWhiteSpace(fileInfo.RootFolderId)) {
+            textWriter.Write(fileInfo.RootFolderId);
+            textWriter.Write(PropertySeparator);
         }
-        return textWriter.WriteLineAsync(string.Join(PropertySeparator, fileInfo.Id, fileInfo.RootFolderId, fileInfo.Path));
+        textWriter.WriteLine(fileInfo.Path);
+
+        return Task.CompletedTask;
     }
 
     private static string GetPathFromProperties(string[] properties) {

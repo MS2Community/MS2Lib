@@ -1,122 +1,107 @@
 ﻿using System;
+using System.Buffers;
+using System.Buffers.Text;
 using System.IO;
 using System.IO.Compression;
 using System.Threading.Tasks;
-using Org.BouncyCastle.Crypto;
-using Org.BouncyCastle.Crypto.IO;
-using Org.BouncyCastle.Crypto.Parameters;
-using Org.BouncyCastle.Security;
-using Org.BouncyCastle.Utilities.Encoders;
 
 namespace MS2Lib;
 
 public static class CryptoHelper {
+    // Small enough to stay in the L1 cache between the two steps, and a multiple of both a cipher block and the three
+    // bytes that base64 turns into four.
+    private const int PieceLength = 12 << 10;
+
+    // How archives store an empty file. Zlib9Compressor returns nothing for one.
+    private static ReadOnlySpan<byte> EmptyZlibStream => [0x78, 0xDA, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+    [ThreadStatic]
+    private static Zlib9Compressor _threadCompressor;
+
     #region Decrypt
     public static async Task<MemoryStream> GetDecryptionStreamAsync(Stream input, IMS2SizeHeader size, IMultiArray key, IMultiArray iv, bool zlibCompressed) {
-        using var ms = new MemoryStream();
+        int encodedLength = checked((int) size.EncodedSize);
+        byte[] encoded = ArrayPool<byte>.Shared.Rent(encodedLength);
+        byte[] payload = ArrayPool<byte>.Shared.Rent(Base64.GetMaxDecodedFromUtf8Length(encodedLength));
+        try {
+            int read = await input.ReadAtLeastAsync(encoded.AsMemory(0, encodedLength), encodedLength, false).ConfigureAwait(false);
+            // missing bytes are not valid base64, so they fail below
+            encoded.AsSpan(read, encodedLength - read).Clear();
 
-        byte[] encodedBytes = new byte[size.EncodedSize];
-        await input.ReadAsync(encodedBytes, 0, encodedBytes.Length).ConfigureAwait(false);
+            if (Base64.DecodeFromUtf8(encoded.AsSpan(0, encodedLength), payload, out _, out int payloadLength) != OperationStatus.Done) {
+                throw new IOException("invalid characters encountered in base64 data");
+            }
+            if (payloadLength != size.CompressedSize) {
+                throw new ArgumentException("Compressed bytes from input do not match with header size.", nameof(input));
+            }
 
-        var encoder = new Base64Encoder();
-        encoder.Decode(encodedBytes, 0, encodedBytes.Length, ms);
-        if (ms.Length != size.CompressedSize) {
-            throw new ArgumentException("Compressed bytes from input do not match with header size.", nameof(input));
+            new AesCtr(key[(uint) size.CompressedSize], iv[(uint) size.CompressedSize]).Transform(payload.AsSpan(0, payloadLength));
+
+            byte[] bytes = new byte[size.Size];
+            using var payloadStream = new MemoryStream(payload, 0, payloadLength, false);
+            using Stream readStream = zlibCompressed ? new ZLibStream(payloadStream, CompressionMode.Decompress) : payloadStream;
+            if (readStream.ReadAtLeast(bytes, bytes.Length, false) != size.Size) {
+                throw new ArgumentException("Size bytes from input do not match with header size.", nameof(input));
+            }
+
+            return new MemoryStream(bytes);
+        } finally {
+            ArrayPool<byte>.Shared.Return(encoded);
+            ArrayPool<byte>.Shared.Return(payload);
         }
-
-        ms.Position = 0;
-        return await InternalGetDecryptionStreamAsync(ms, size, key, iv, zlibCompressed).ConfigureAwait(false);
-    }
-
-    private static async Task<MemoryStream> InternalGetDecryptionStreamAsync(Stream input, IMS2SizeHeader size, IMultiArray key, IMultiArray iv, bool zlibCompressed) {
-        IBufferedCipher cipher = CipherUtilities.GetCipher("AES/CTR/NoPadding");
-        KeyParameter keyParam = ParameterUtilities.CreateKeyParameter("AES", key[(uint) size.CompressedSize]);
-        cipher.Init(true, new ParametersWithIV(keyParam, iv[(uint) size.CompressedSize]));
-
-        return await InternalGetDecryptionStreamAsync(input, size, cipher, zlibCompressed).ConfigureAwait(false);
-    }
-
-    private static async Task<MemoryStream> InternalGetDecryptionStreamAsync(Stream input, IMS2SizeHeader size, IBufferedCipher cipher, bool zlibCompressed) {
-        await using var cs = new CipherStream(input, cipher, null);
-        byte[] bytes = new byte[size.Size];
-
-        Stream readStream;
-        if (zlibCompressed) {
-            readStream = new ZLibStream(cs, CompressionMode.Decompress, true);
-        } else {
-            readStream = cs;
-        }
-
-        int totalRead = 0;
-        int remaining = bytes.Length;
-        while (remaining > 0) {
-            int read = await readStream.ReadAsync(bytes, totalRead, remaining).ConfigureAwait(false);
-            if (read == 0) break;
-            totalRead += read;
-            remaining -= read;
-        }
-
-        if (zlibCompressed) {
-            await readStream.DisposeAsync().ConfigureAwait(false);
-        }
-
-        if (totalRead != size.Size) {
-            throw new ArgumentException("Size bytes from input do not match with header size.", nameof(input));
-        }
-
-        return new MemoryStream(bytes);
     }
     #endregion
 
     #region Encrypt
     public static async Task<(MemoryStream output, IMS2SizeHeader size)> GetEncryptionStreamAsync(Stream input, long inputSize, IMultiArray key, IMultiArray iv, bool zlibCompress) {
-        if (zlibCompress) {
-            using var ms = new MemoryStream();
-            await using (var z = new ZLibStream(ms, CompressionLevel.SmallestSize, true)) {
-                byte[] inputBytes = new byte[inputSize];
-                int read = await input.ReadAsync(inputBytes, 0, (int) inputSize).ConfigureAwait(false);
-                if (read != inputSize) {
-                    throw new EndOfStreamException();
-                }
-                await z.WriteAsync(inputBytes, 0, (int) inputSize).ConfigureAwait(false);
-            }
-
-            ms.Position = 0;
-            return await InternalGetEncryptionStreamAsync(ms, ms.Length, key, iv, inputSize).ConfigureAwait(false);
-        }
-
-        return await InternalGetEncryptionStreamAsync(input, inputSize, key, iv, inputSize).ConfigureAwait(false);
-    }
-
-    private static async Task<(MemoryStream output, IMS2SizeHeader size)> InternalGetEncryptionStreamAsync(Stream input, long inputSize, IMultiArray key, IMultiArray iv, long headerSize) {
-        IBufferedCipher cipher = CipherUtilities.GetCipher("AES/CTR/NoPadding");
-        KeyParameter keyParam = ParameterUtilities.CreateKeyParameter("AES", key[inputSize]);
-        cipher.Init(true, new ParametersWithIV(keyParam, iv[inputSize]));
-
-        return await InternalGetEncryptionStreamAsync(input, inputSize, cipher, headerSize).ConfigureAwait(false);
-    }
-
-    private static async Task<(MemoryStream output, IMS2SizeHeader size)> InternalGetEncryptionStreamAsync(Stream input, long inputSize, IBufferedCipher cipher, long headerSize) {
-        byte[] inputBytes = new byte[inputSize];
-        int read = await input.ReadAsync(inputBytes, 0, (int) inputSize).ConfigureAwait(false);
-        if (inputSize != read) {
+        byte[] payload = new byte[inputSize];
+        int read = await input.ReadAtLeastAsync(payload, payload.Length, false).ConfigureAwait(false);
+        if (read != inputSize) {
             throw new EndOfStreamException();
         }
-        using var msInput = new MemoryStream(inputBytes);
 
-        await using var cs = new CipherStream(msInput, cipher, null);
-        using var ms = new MemoryStream();
+        int payloadLength = payload.Length;
+        if (zlibCompress) {
+            byte[] compressed = Array.Empty<byte>();
+            payloadLength = Deflate(_threadCompressor ??= new Zlib9Compressor(), payload, ref compressed);
+            payload = compressed;
+        }
 
-        var output = new MemoryStream();
-        await cs.CopyToAsync(ms).ConfigureAwait(false);
-        byte[] data = ms.ToArray();
-        var encoder = new Base64Encoder();
+        byte[] encoded = new byte[GetEncodedLength(payloadLength)];
+        EncryptAndEncode(payload.AsSpan(0, payloadLength), key, iv, encoded);
 
-        encoder.Encode(data, 0, data.Length, output);
+        // the last argument lets callers at the buffer
+        return (new MemoryStream(encoded, 0, encoded.Length, true, true), new MS2SizeHeader(encoded.Length, payloadLength, inputSize));
+    }
 
-        var header = new MS2SizeHeader(output.Length, inputSize, headerSize);
-        output.Position = 0;
-        return (output, header);
+    /// <summary>Deflates one file or header table, and returns the length of the result.</summary>
+    internal static int Deflate(Zlib9Compressor compressor, ReadOnlySpan<byte> source, ref byte[] destination) {
+        if (!source.IsEmpty) {
+            return compressor.Compress(source, ref destination);
+        }
+
+        PackBuffers.EnsureLength(ref destination, EmptyZlibStream.Length);
+        EmptyZlibStream.CopyTo(destination);
+        return EmptyZlibStream.Length;
+    }
+
+    internal static int GetEncodedLength(int payloadLength) {
+        return Base64.GetMaxEncodedToUtf8Length(payloadLength);
+    }
+
+    /// <summary>
+    ///     Encrypts <paramref name="payload" /> in place and writes it as base64 to <paramref name="destination" />, which
+    ///     must be exactly as long as <see cref="GetEncodedLength" /> says.
+    /// </summary>
+    internal static void EncryptAndEncode(Span<byte> payload, IMultiArray key, IMultiArray iv, Span<byte> destination) {
+        var cipher = new AesCtr(key[payload.Length], iv[payload.Length]);
+        while (payload.Length > 0) {
+            Span<byte> piece = payload.Slice(0, Math.Min(payload.Length, PieceLength));
+            cipher.Transform(piece);
+            Base64.EncodeToUtf8(piece, destination, out _, out int written);
+            payload = payload.Slice(piece.Length);
+            destination = destination.Slice(written);
+        }
     }
     #endregion
 }

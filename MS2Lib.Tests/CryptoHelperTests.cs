@@ -202,6 +202,32 @@ namespace MS2Lib.Tests
 
             await Assert.ThrowsExceptionAsync<EndOfStreamException>(() => CryptoHelper.GetEncryptionStreamAsync(inputStream, inputStream.Length + 1, Cryptography.NS2F.Key, Cryptography.NS2F.IV, false));
         }
+
+        [TestMethod]
+        public async Task GetDecryptionStreamAsync_WrappedBase64_IgnoresWhitespace()
+        {
+            byte[] content = Encoding.ASCII.GetBytes("some text that is long enough to be wrapped");
+            var (stream, size) = await CryptoHelper.GetEncryptionStreamAsync(new MemoryStream(content), content.Length, Cryptography.MS2F.Key, Cryptography.MS2F.IV, true);
+            string encoded = Encoding.ASCII.GetString(stream.ToArray()).Insert(20, "\r\n").Insert(10, " \t");
+
+            using MemoryStream input = new MemoryStream(Encoding.ASCII.GetBytes(encoded));
+            using Stream output = await CryptoHelper.GetDecryptionStreamAsync(input, new MS2SizeHeader(encoded.Length, size.CompressedSize, size.Size), Cryptography.MS2F.Key, Cryptography.MS2F.IV, true);
+
+            byte[] decoded = new byte[content.Length];
+            output.ReadExactly(decoded);
+            CollectionAssert.AreEqual(content, decoded);
+        }
+
+        [TestMethod]
+        public async Task GetEncryptionStreamAsync_Result_ExposesItsBuffer()
+        {
+            using MemoryStream inputStream = new MemoryStream(new byte[100]);
+
+            var (stream, _) = await CryptoHelper.GetEncryptionStreamAsync(inputStream, inputStream.Length, Cryptography.MS2F.Key, Cryptography.MS2F.IV, true);
+
+            Assert.IsTrue(stream.TryGetBuffer(out ArraySegment<byte> buffer));
+            CollectionAssert.AreEqual(stream.ToArray(), buffer.ToArray());
+        }
         #endregion
     }
 }
