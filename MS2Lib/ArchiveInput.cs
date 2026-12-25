@@ -12,7 +12,7 @@ namespace MS2Lib;
 /// <param name="Name">Its path inside the archive.</param>
 /// <param name="CompressionType">How the archive stores it.</param>
 /// <param name="RemoveCarriageReturns">Whether to drop every carriage return, which text files need to pack the same on every platform.</param>
-/// <param name="LengthHint">How long the file is, for planning the work, if the caller already knows. Packing goes by the real length.</param>
+/// <param name="LengthHint">How long the file is, for planning the work, if the caller already knows. Packing goes by the real length, but fails if hints far too small put more than 2 GB in one part of the work.</param>
 public sealed record MS2SourceFile(string FilePath, string Name, CompressionType CompressionType, bool RemoveCarriageReturns, long? LengthHint = null);
 
 /// <summary>The files that <see cref="ArchiveWriter" /> packs, in archive order.</summary>
@@ -130,12 +130,12 @@ internal sealed class SourceFileInput : ArchiveInput {
         if (fileLength > MaxFileLength) {
             throw new IOException($"The file '{file.FilePath}' is too big to pack.");
         }
-        if (fileLength == 0 && file.RemoveCarriageReturns) {
+        if (fileLength == 0) {
             // some file systems only find out how long a file is by reading it
             byte[] content = File.ReadAllBytes(file.FilePath);
             PackBuffers.EnsureLength(ref buffer, content.Length);
             content.CopyTo(buffer, 0);
-            return RemoveCarriageReturns(buffer.AsSpan(0, content.Length));
+            return file.RemoveCarriageReturns ? RemoveCarriageReturns(buffer.AsSpan(0, content.Length)) : content.Length;
         }
 
         int length = (int) fileLength;

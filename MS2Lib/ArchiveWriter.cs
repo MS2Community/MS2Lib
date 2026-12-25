@@ -327,7 +327,8 @@ internal sealed class ArchiveWriter {
     #region Header file
     private void PackFileInfos() {
         IMS2FileInfoCrypto crypto = _input.Repository.GetFileInfoReaderCrypto();
-        using var table = new MemoryStream(_input.Count * TableRowLength);
+        // stays open, because a repository may return a stream that reads it only when the header is written
+        var table = new MemoryStream(_input.Count * TableRowLength);
         using (var writer = new StreamWriter(table, Encoding.ASCII, 1 << 10, true)) {
             writer.NewLine = "\r\n";
             for (int i = 0; i < _input.Count; i++) {
@@ -341,7 +342,8 @@ internal sealed class ArchiveWriter {
 
     private void PackFileHeaders() {
         IMS2FileHeaderCrypto crypto = _input.Repository.GetFileHeaderCrypto();
-        using var table = new MemoryStream(_input.Count * TableRowLength);
+        // stays open, because a repository may return a stream that reads it only when the header is written
+        var table = new MemoryStream(_input.Count * TableRowLength);
 
         long offset = 0;
         for (int i = 0; i < _segments.Length; i++) {

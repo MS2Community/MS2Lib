@@ -60,14 +60,11 @@ public class MS2File : IMS2File {
         }
 
         Stream dataStream = GetDataStream();
-        return IsDataEncrypted ? DecryptAsync(dataStream) : Task.FromResult(dataStream);
-    }
-
-    private async Task<Stream> DecryptAsync(Stream dataStream) {
-        // A view of the data file stays mapped until it is disposed, and there is a limit on how many can be.
-        await using (dataStream) {
-            return await Archive.CryptoRepository.GetDecryptionStreamAsync(dataStream, Header.Size, IsZlibCompressed).ConfigureAwait(false);
+        if (IsDataEncrypted) {
+            return Archive.CryptoRepository.GetDecryptionStreamAsync(dataStream, Header.Size, IsZlibCompressed);
         }
+
+        return Task.FromResult(dataStream);
     }
 
     public virtual Task<(Stream stream, IMS2SizeHeader size)> GetStreamForArchivingAsync() {

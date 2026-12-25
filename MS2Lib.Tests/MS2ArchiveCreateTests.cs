@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -173,6 +174,55 @@ namespace MS2Lib.Tests
             await MS2Archive.CreateAsync(repo, new[] { AddFile("a", new byte[100]), AddFile("b", new byte[100]) }, _header, _data);
 
             Assert.AreEqual("encryptedencrypted", File.ReadAllText(_data));
+        }
+
+        /// <summary>Changes nothing, and returns streams that read what they were given only when they are read.</summary>
+        private sealed class LazyRepository : IMS2ArchiveCryptoRepository
+        {
+            private readonly IMS2ArchiveCryptoRepository _repo = Repositories.Repos[MS2CryptoMode.MS2F];
+
+            public MS2CryptoMode CryptoMode => _repo.CryptoMode;
+
+            public IMS2ArchiveHeaderCrypto GetArchiveHeaderCrypto() => _repo.GetArchiveHeaderCrypto();
+            public IMS2FileInfoCrypto GetFileInfoReaderCrypto() => _repo.GetFileInfoReaderCrypto();
+            public IMS2FileHeaderCrypto GetFileHeaderCrypto() => _repo.GetFileHeaderCrypto();
+
+            public Task<Stream> GetDecryptionStreamAsync(Stream input, IMS2SizeHeader size, bool zlibCompressed) =>
+                Task.FromResult<Stream>(new BufferedStream(input));
+
+            public Task<(Stream output, IMS2SizeHeader size)> GetEncryptionStreamAsync(Stream input, long inputSize, bool zlibCompress) =>
+                Task.FromResult<(Stream, IMS2SizeHeader)>((new BufferedStream(input), new MS2SizeHeader(inputSize, inputSize, inputSize)));
+        }
+
+        [TestMethod]
+        public async Task CreateAsync_LazyRepository_StoresAndReadsTheFiles()
+        {
+            byte[] content = { 1, 2, 3, 4, 5 };
+            var repo = new LazyRepository();
+            await MS2Archive.CreateAsync(repo, new[] { AddFile("a", content) }, _header, _data);
+            CollectionAssert.AreEqual(content, File.ReadAllBytes(_data));
+            StringAssert.Contains(File.ReadAllText(_header), "1,a");
+
+            using var archive = new MS2Archive(repo);
+            using MemoryMappedFile mapped = MemoryMappedFile.CreateFromFile(_data);
+            var file = new MS2File(archive, mapped, new MS2FileInfo("1", "a"), new MS2FileHeader(new MS2SizeHeader(5, 5, 5), 1, 0, CompressionType.Zlib), true);
+            CollectionAssert.AreEqual(content, (await ReadAsync(file)).Take(5).ToArray());
+        }
+
+        [TestMethod]
+        public async Task CreateAsync_FileWithoutLength_ReadsIt()
+        {
+            const string path = "/proc/version";
+            if (!File.Exists(path) || new FileInfo(path).Length != 0)
+            {
+                Assert.Inconclusive("Only Linux has such files.");
+            }
+
+            await MS2Archive.CreateAsync(Repositories.Repos[MS2CryptoMode.MS2F], new[] { new MS2SourceFile(path, "a", CompressionType.Zlib, false) }, _header, _data);
+
+            using var archive = new MS2Archive(Repositories.Repos[MS2CryptoMode.MS2F]);
+            await archive.LoadAsync(_header, _data);
+            CollectionAssert.AreEqual(File.ReadAllBytes(path), await ReadAsync(archive.Single()));
         }
 
         [TestMethod]
